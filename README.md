@@ -32,6 +32,10 @@ Requisitos: Android Studio reciente (AGP 9.4, Gradle 9.8) y el SDK de Android 37
 
 La versión `release` se firma con la clave de debug de cada computadora. Un APK compilado en otra computadora no se puede instalar encima del tuyo (Android exige la misma firma): exportá los ajustes antes de cambiar de compilación.
 
+### Sin instalar nada
+
+GitHub Actions compila el APK en cada push (workflow **Compilar APK**): entrá a la pestaña **Actions**, abrí la última compilación y bajá el APK desde **Artifacts** (hay que iniciar sesión en GitHub). Para que cada APK se instale encima del anterior, el secreto `DEBUG_KEYSTORE_BASE64` del repositorio tiene que contener un `debug.keystore` en base64; sin él, cada compilación sale con una firma distinta.
+
 ## Permisos
 
 - **Vincular widgets**: Android lo pide la primera vez que se agrega o restaura un widget.

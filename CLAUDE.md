@@ -18,6 +18,7 @@ All user-facing text (UI strings, toasts, error messages, README) is in Spanish 
 
 - Use `release` for real testing; Compose `debug` builds are much slower. Release is minified (R8) and signed with the local debug key so it installs over a debug build and keeps data. `gradle.properties` raises JVM memory because R8 needs it.
 - There are no tests and no lint configuration.
+- CI: `.github/workflows/build.yml` runs `assembleRelease` on every push (except Markdown-only ones) and uploads the APK. It signs with the `DEBUG_KEYSTORE_BASE64` secret when present, otherwise with a throwaway key.
 - Room schemas are exported to `app/schemas/` via KSP (`room.schemaLocation`); commit the new JSON when the DB version changes.
 
 ## Architecture
