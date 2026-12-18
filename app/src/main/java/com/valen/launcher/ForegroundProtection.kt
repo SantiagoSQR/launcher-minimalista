@@ -12,16 +12,11 @@ import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-
-internal fun lockedKey(packageName: String) = stringPreferencesKey("lock-foreground:$packageName")
-
-internal fun protectionKey(packageName: String) = stringPreferencesKey("protect-foreground:$packageName")
 
 internal fun Context.protectionEnabled(): Boolean {
     val service = ComponentName(this, ForegroundProtection::class.java)
@@ -75,12 +70,13 @@ internal class ForegroundProtection : AccessibilityService() {
             }
             if (foreground == packageName || foreground == settings ||
                 isActivity(foreground, event.className?.toString()) ||
-                rules?.get(lockedKey(foreground)) == "on"
+                rules.levelOf(foreground) == AppLevel.Locked
             ) revoke()
         }
         if (foreground != settings && foreground != packageName &&
-            (rules?.get(lockedKey(foreground)) == "on" ||
-                (fromSettings && rules?.get(protectionKey(foreground)) == "on"))
+            (rules.levelOf(foreground) == AppLevel.Locked ||
+                // Android Settings can open any app directly, which would skip the pause.
+                (fromSettings && rules.levelOf(foreground) >= AppLevel.Pause))
         ) {
             performGlobalAction(GLOBAL_ACTION_HOME)
         }

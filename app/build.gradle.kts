@@ -12,8 +12,8 @@ android {
         applicationId = "com.valen.launcher"
         minSdk = 34
         targetSdk = 37
-        versionCode = 13
-        versionName = "1.1.0"
+        versionCode = 14
+        versionName = "1.2.0"
     }
 
     buildTypes {

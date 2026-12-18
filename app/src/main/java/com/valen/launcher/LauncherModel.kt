@@ -29,19 +29,15 @@ import org.json.JSONArray
 import java.text.Normalizer
 import java.util.Locale
 
-internal val Application.preferences by preferencesDataStore("launcher")
+internal val Application.preferences by preferencesDataStore("launcher", produceMigrations = { listOf(legacyLevelsMigration) })
 
 data class App(val component: ComponentName, val label: String) {
     val id get() = component.flattenToString()
-    val hidden get() = hiddenKey(component.packageName)
-    val locked get() = lockedKey(component.packageName)
-    val protected get() = protectionKey(component.packageName)
-    val restricted get() = stringPreferencesKey("restricted:$id")
+    val packageName: String get() = component.packageName
     val alias get() = stringPreferencesKey("alias:$id")
 }
 
 val favoritesKey = stringPreferencesKey("favorites")
-fun hiddenKey(packageName: String) = stringPreferencesKey("hidden:$packageName")
 val hiddenDelayKey = stringPreferencesKey("hidden-delay")
 val progressionKey = stringPreferencesKey("progression")
 val autoKey = stringPreferencesKey("auto")
@@ -65,7 +61,8 @@ fun searchKey(value: String): String =
         .replace(Regex("\\p{M}+"), "").lowercase(Locale.ROOT)
 
 private const val backupFormat = "launcher-minimalista-backup"
-private const val backupVersion = 1
+/** 2: per-app levels ("level:<pkg>") replace the four separate switches; version 1 files are converted on import. */
+private const val backupVersion = 2
 
 class LauncherModel(private val app: Application) : AndroidViewModel(app) {
     private val database = Room.databaseBuilder(app, LauncherDatabase::class.java, "launcher.db")
@@ -122,13 +119,14 @@ class LauncherModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun isHidden(packageName: String): Boolean = preferences.value?.get(hiddenKey(packageName)) == "on"
+    /** Hidden and locked apps stay out of search, favorites, widgets and statistics. */
+    fun isHidden(packageName: String): Boolean = preferences.value.levelOf(packageName) >= AppLevel.Hidden
 
     fun addWidget(id: Int, cellWidth: Float, rejected: () -> Unit) {
         viewModelScope.launch {
             widgetPolicy.withLock {
                 val info = widgetManager.getAppWidgetInfo(id)
-                val hidden = info != null && app.preferences.data.first()[hiddenKey(info.provider.packageName)] == "on"
+                val hidden = info != null && app.preferences.data.first().levelOf(info.provider.packageName) >= AppLevel.Hidden
                 if (info == null || hidden) {
                     widgetHost.deleteAppWidgetId(id)
                     rejected()
@@ -234,7 +232,7 @@ class LauncherModel(private val app: Application) : AndroidViewModel(app) {
 
     /** True when [target] passed the pause recently enough to count as still open. */
     fun isStillOpen(target: App): Boolean {
-        if (preferences.value?.get(target.locked) == "on") return false
+        if (preferences.value.levelOf(target.packageName) == AppLevel.Locked) return false
         val window = resumeWindowMs()
         if (window <= 0) return false
         val lastUsed = sessions[target.component.packageName] ?: return false
@@ -315,12 +313,13 @@ class LauncherModel(private val app: Application) : AndroidViewModel(app) {
         return active
     }
 
+    /** Unlocking keeps the pause: lowering it further is one tap in the app's settings. */
     fun unlock(target: App) {
-        if (blockedAccess) save(target.locked, "off")
+        if (blockedAccess) viewModelScope.launch { app.preferences.edit { it.setLevel(target.packageName, AppLevel.Pause) } }
     }
 
     fun requestInterruption(target: App) {
-        if (preferences.value?.get(target.locked) == "on" && !blockedAccess) return
+        if (preferences.value.levelOf(target.packageName) == AppLevel.Locked && !blockedAccess) return
         lookup?.cancel()
         val delays = preferences.value?.get(progressionKey)?.let(::parseDelays) ?: defaultProgression
         lookup = viewModelScope.launch {
@@ -360,9 +359,9 @@ class LauncherModel(private val app: Application) : AndroidViewModel(app) {
 
     fun launch(target: App, attempt: Interruption? = null): Boolean {
         val data = preferences.value ?: return false
-        val protected = data[target.protected] == "on"
-        val locked = data[target.locked] == "on"
-        val gated = data[target.hidden] == "on" || data[target.restricted] == "on" || protected
+        val level = data.levelOf(target.packageName)
+        val locked = level == AppLevel.Locked
+        val gated = level >= AppLevel.Pause
         val resumed = attempt == null && gated && !locked && isStillOpen(target)
         if (attempt == null && gated && !resumed) return false
         if (locked && (!blockedAccess || attempt == null)) return false
@@ -372,7 +371,7 @@ class LauncherModel(private val app: Application) : AndroidViewModel(app) {
         }
         val opened = start(target)
         if (locked && !opened) ForegroundProtection.revoke()
-        val pkg = target.component.packageName
+        val pkg = target.packageName
         if (opened) {
             lastLaunched = pkg
             if (!locked && (attempt != null || resumed)) sessions[pkg] = android.os.SystemClock.elapsedRealtime()
@@ -426,6 +425,7 @@ class LauncherModel(private val app: Application) : AndroidViewModel(app) {
         app.preferences.edit { data ->
             data.clear()
             values.keys().forEach { key -> data[stringPreferencesKey(key)] = values.getString(key) }
+            data.convertLegacyLevels()
         }
         root.optJSONArray("history")?.let { rows ->
             val events = List(rows.length()) { i ->
@@ -503,24 +503,29 @@ class LauncherModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun toggleHidden(target: App, rejected: (String) -> Unit) {
+    /**
+     * Changes an app's level. Hiding needs the app out of favorites and without widgets first; a
+     * locked app only leaves that level through [unlock], after the ten-minute wait.
+     */
+    fun setLevel(target: App, level: AppLevel, rejected: (String) -> Unit) {
         viewModelScope.launch {
             widgetPolicy.withLock {
-                if (!isHidden(target.component.packageName) && widgetDao.all().any {
-                    ComponentName.unflattenFromString(it.provider)?.packageName == target.component.packageName
-                }) {
-                    rejected("Quitá los widgets de la aplicación primero")
-                    return@withLock
+                val pkg = target.packageName
+                val current = app.preferences.data.first().levelOf(pkg)
+                if (current == level || current == AppLevel.Locked) return@withLock
+                if (level == AppLevel.Hidden && current < AppLevel.Hidden) {
+                    if (widgetDao.all().any { ComponentName.unflattenFromString(it.provider)?.packageName == pkg }) {
+                        rejected("Quitá los widgets de la aplicación primero")
+                        return@withLock
+                    }
+                    if (decodeFavorites(app.preferences.data.first()[favoritesKey]).any {
+                        ComponentName.unflattenFromString(it)?.packageName == pkg
+                    }) {
+                        rejected("Quitá la aplicación de favoritos primero")
+                        return@withLock
+                    }
                 }
-                var blocked = false
-                app.preferences.edit { data ->
-                    if (data[target.hidden] == "on") data.remove(target.hidden)
-                    else if (decodeFavorites(data[favoritesKey]).any {
-                        ComponentName.unflattenFromString(it)?.packageName == target.component.packageName
-                    }) blocked = true
-                    else data[target.hidden] = "on"
-                }
-                if (blocked) rejected("Quitá la aplicación de favoritos primero")
+                app.preferences.edit { it.setLevel(pkg, level) }
             }
         }
     }
@@ -528,7 +533,7 @@ class LauncherModel(private val app: Application) : AndroidViewModel(app) {
     fun toggleFavorite(target: App) {
         viewModelScope.launch {
             app.preferences.edit {
-                if (it[target.hidden] == "on") return@edit
+                if (it.levelOf(target.packageName) >= AppLevel.Hidden) return@edit
                 val id = target.id
                 val current = decodeFavorites(it[favoritesKey])
                 it[favoritesKey] = JSONArray(if (id in current) current - id else current + id).toString()

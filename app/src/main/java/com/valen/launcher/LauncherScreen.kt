@@ -172,7 +172,8 @@ private fun LauncherContent(
         val byId = apps.associateBy { it.id }
         favoriteIds.mapNotNull(byId::get)
     }
-    fun locked(app: App) = preferences?.get(app.locked) == "on"
+    fun level(app: App) = preferences.levelOf(app.packageName)
+    fun locked(app: App) = level(app) == AppLevel.Locked
     val visibleFavorites = favorites.filterNot(::locked)
 
     // Page positions. ring: even = home, odd = widgets; the two pages wrap around like a carousel, so
@@ -206,14 +207,15 @@ private fun LauncherContent(
     }
     fun open(app: App) {
         val data = preferences ?: return
-        val hidden = data[app.hidden] == "on"
-        val locked = data[app.locked] == "on"
+        val level = data.levelOf(app.packageName)
+        val hidden = level == AppLevel.Hidden
+        val locked = level == AppLevel.Locked
         if (locked && screen != Screen.Locked) return
         if (hidden && screen != Screen.Hidden && !locked) return
         returnToSearch = screen == Screen.Drawer
         autoArmed = false
         keyboard?.hide()
-        val gated = data[app.restricted] == "on" || data[app.protected] == "on" || hidden || locked
+        val gated = level >= AppLevel.Pause
         if (gated && (locked || !model.isStillOpen(app))) {
             selected = app
             screen = Screen.Wait
@@ -304,7 +306,7 @@ private fun LauncherContent(
     val normalized = remember(query) { searchKey(query.trim()) }
     val searchIndex = remember(apps, preferences) {
         if (preferences == null) emptyList()
-        else apps.filter { preferences?.get(it.hidden) != "on" && !locked(it) }
+        else apps.filter { level(it) < AppLevel.Hidden }
             .map { it to searchKey(title(it)) }
             .sortedBy { it.second }
     }
@@ -320,7 +322,7 @@ private fun LauncherContent(
     val exact = results.filter { it.second == 0 }.singleOrNull()?.first
     val auto = preferences?.get(autoKey) != "off"
     val automaticApp = (sole?.first ?: exact)?.takeIf {
-        (preferences?.get(it.restricted) != "on" && preferences?.get(it.protected) != "on") || model.isStillOpen(it)
+        level(it) == AppLevel.Free || model.isStillOpen(it)
     }
     LaunchedEffect(screen, query, automaticApp, auto, autoArmed) {
         if (screen == Screen.Drawer && auto && autoArmed && normalized.isNotEmpty() && automaticApp != null) {
@@ -619,7 +621,7 @@ private fun LauncherContent(
                 if (matches.isEmpty()) BasicText("Sin resultados", style = tone)
                 LazyColumn {
                     items(matches, key = { it.id }) { app ->
-                        ManagementAction(title(app), tone, if (preferences?.get(app.hidden) == "on") "Oculta" else "›") {
+                        ManagementAction(title(app), tone, level(app).takeIf { it != AppLevel.Free }?.label ?: "›") {
                             configure(app)
                         }
                     }
@@ -630,17 +632,14 @@ private fun LauncherContent(
               BackHandler(confirmLock) { confirmLock = false }
               Box(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
-                    val restricted = preferences?.get(app.restricted) == "on"
-                    val hidden = preferences?.get(app.hidden) == "on"
-                    val isLocked = locked(app)
-                    val protected = preferences?.get(app.protected) == "on"
+                    val current = level(app)
+                    val isLocked = current == AppLevel.Locked
+                    val isSettings = app.component.packageName == settingsPackage
                     val favorite = app.id in favoriteIds
                     ManagementTitle(title(app), tone)
                     val status = listOfNotNull(
-                        "Bloqueada".takeIf { isLocked },
-                        "Oculta".takeIf { hidden && !isLocked },
-                        "Con demora".takeIf { !isLocked && (restricted || protected) },
-                        "En favoritos".takeIf { favorite }
+                        current.label.takeIf { current != AppLevel.Free },
+                        "En favoritos".takeIf { favorite && !isLocked }
                     ).joinToString(" · ")
                     if (status.isNotEmpty()) BasicText(status, style = tone.copy(fontSize = 14.sp, color = palette.accent))
                     ManagementGroup("Nombre y acceso", tone) {
@@ -650,38 +649,34 @@ private fun LauncherContent(
                             keyboard?.hide()
                             screen = appOrigin
                         }
-                        if (!hidden && !isLocked) {
+                        if (current < AppLevel.Hidden) {
                             ManagementAction(if (favorite) "Quitar de favoritos" else "Añadir a favoritos", tone) {
                                 model.toggleFavorite(app)
                             }
                         }
                     }
-                    ManagementGroup("Apertura", tone) {
-                        ManagementSwitch("Pausa al abrir", restricted, tone) {
-                            model.save(app.restricted, if (it) "on" else "off")
-                        }
-                        if (app.component.packageName != settingsPackage) {
-                            ManagementSwitch("Protección desde Ajustes", protected, tone) {
-                                model.save(app.protected, if (it) "on" else "off")
-                            }
-                            if ((protected || isLocked) && !protectionEnabled) {
-                                ManagementAction("Abrir ajustes de accesibilidad", tone) {
-                                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    ManagementGroup("Nivel", tone) {
+                        if (isLocked) {
+                            BasicText(AppLevel.Locked.description + " Al desbloquearla queda con pausa.",
+                                Modifier.padding(vertical = 10.dp), style = tone.copy(fontSize = 14.sp))
+                        } else {
+                            // Android Settings cannot be locked: it is how the accessibility service gets turned off.
+                            AppLevel.entries.filter { !(isSettings && it == AppLevel.Locked) }.forEach { option ->
+                                LevelOption(option, option == current, tone) {
+                                    if (option == AppLevel.Locked) confirmLock = true
+                                    else model.setLevel(app, option) { message ->
+                                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             }
                         }
-                    }
-                    ManagementGroup("Visibilidad y bloqueo", tone) {
-                        ManagementAction(if (hidden) "Mostrar aplicación" else "Ocultar aplicación", tone) {
-                            model.toggleHidden(app) { message ->
-                                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                        if (current >= AppLevel.Pause && !isSettings && !protectionEnabled) {
+                            BasicText("Con el servicio de accesibilidad del launcher activo, tampoco se puede abrir " +
+                                "desde Ajustes de Android" + (if (isLocked) " ni desde ningún otro lado." else "."),
+                                Modifier.padding(top = 6.dp), style = tone.copy(fontSize = 13.sp, color = palette.text.copy(alpha = .7f)))
+                            ManagementAction("Abrir ajustes de accesibilidad", tone) {
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                             }
-                        }
-                        if (app.component.packageName != settingsPackage) {
-                            if (isLocked) {
-                                BasicText("Para quitar el bloqueo, entrá en Apps bloqueadas.",
-                                    Modifier.padding(vertical = 10.dp), style = tone.copy(fontSize = 14.sp))
-                            } else ManagementAction("Bloquear app", tone) { confirmLock = true }
                         }
                     }
                     ManagementGroup("Android", tone) {
@@ -697,7 +692,9 @@ private fun LauncherContent(
                     Spacer(Modifier.height(20.dp))
                 }
                 if (confirmLock) LockConfirmation(title(app), tone, cancel = { confirmLock = false }) {
-                    model.save(app.locked, "on")
+                    model.setLevel(app, AppLevel.Locked) { message ->
+                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                    }
                     confirmLock = false
                 }
               }
@@ -707,7 +704,7 @@ private fun LauncherContent(
                 { id, label -> apps.firstOrNull { it.id == id }?.let(::title) ?: label },
                 { id ->
                     android.content.ComponentName.unflattenFromString(id)?.packageName?.let { pkg ->
-                        preferences?.get(hiddenKey(pkg)) == "on" || preferences?.get(lockedKey(pkg)) == "on"
+                        preferences.levelOf(pkg) >= AppLevel.Hidden
                     } == true
                 }, tone
             ) {
@@ -718,7 +715,7 @@ private fun LauncherContent(
             }, cancel = { screen = Screen.Settings })
             Screen.Hidden -> LazyColumn(Modifier.padding(horizontal = 24.dp)) {
                 item { BasicText("Aplicaciones ocultas", style = tone.copy(fontSize = 28.sp)) }
-                val hidden = apps.filter { preferences?.get(it.hidden) == "on" && !locked(it) }
+                val hidden = apps.filter { level(it) == AppLevel.Hidden }
                 if (hidden.isEmpty()) item { BasicText("No hay aplicaciones ocultas", style = tone) }
                 items(hidden, key = { it.id }) { Action(title(it), tone) { open(it) } }
             }
@@ -1027,7 +1024,7 @@ private fun HelpPanel(style: TextStyle) {
         ),
         "Favoritos" to listOf(
             "Tocá una app" to "La abre.",
-            "Mantené presionada una app" to "Abre su configuración: alias, pausa, ocultar, bloquear.",
+            "Mantené presionada una app" to "Abre su configuración: alias, favorito y nivel.",
             "Abanico" to "Apoyá el dedo en el punto de la esquina y deslizalo hacia una app; al soltar se abre. Si lo mantenés quieto un momento y después arrastrás, movés todo el abanico.",
             "Curva" to "Tocá el botón redondo para cambiar de mano. Deslizá desde el botón hasta una app para abrirla. Mantenelo presionado y arrastrá para mover la curva.",
             "Formato y mano" to "Se cambian en Ajustes › Favoritos.",
@@ -1042,10 +1039,11 @@ private fun HelpPanel(style: TextStyle) {
             "Editar" to "Permite añadir widgets, moverlos, cambiarles el tamaño y quitarlos.",
         ),
         "Pausas y protección" to listOf(
-            "Pausa al abrir" to "Antes de abrir la app hay una cuenta regresiva que crece con cada apertura del día (Demoras progresivas).",
+            "Niveles" to "Cada app tiene un nivel: Libre, Con pausa, Oculta o Bloqueada. Cada uno suma al anterior. Se cambia manteniendo presionada la app.",
+            "Con pausa" to "Antes de abrir la app hay una cuenta regresiva que crece con cada apertura del día (Demoras progresivas). Con el servicio de accesibilidad activo, tampoco se puede abrir desde Ajustes de Android.",
             "Apps que siguen abiertas" to "Si pasaste la pausa y la usaste hace poco, no vuelve a esperar hasta que apagues la pantalla o pase el tiempo configurado.",
-            "Aplicaciones ocultas" to "No aparecen en el buscador. Para verlas, mantené presionada esa opción en Ajustes y esperá.",
-            "Apps bloqueadas" to "Para abrirlas hay que esperar diez minutos con la pantalla encendida en Ajustes › Apps bloqueadas. Antes de bloquear una, te pide confirmar y esperar cinco segundos.",
+            "Aplicaciones ocultas" to "Tienen pausa y no aparecen en el buscador ni en favoritos. Para verlas, mantené presionada esa opción en Ajustes y esperá.",
+            "Apps bloqueadas" to "Para abrirlas hay que esperar diez minutos con la pantalla encendida en Ajustes › Apps bloqueadas. Antes de bloquear una, te pide confirmar y esperar cinco segundos. Al desbloquearla queda con pausa.",
         ),
         "Apariencia" to listOf(
             "Estilo" to "Clásico o Retro (reloj en negrita y filas planas en el buscador).",
@@ -1071,6 +1069,22 @@ private fun HelpPanel(style: TextStyle) {
             }
         }
         item { Spacer(Modifier.height(24.dp)) }
+    }
+}
+
+@Composable
+private fun LevelOption(level: AppLevel, chosen: Boolean, style: TextStyle, select: () -> Unit) {
+    val palette = LocalPalette.current
+    Row(Modifier.fillMaxWidth().clickable(role = Role.RadioButton, onClick = select)
+        .heightIn(min = 56.dp).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            BasicText(level.label, style = style.copy(fontSize = 16.sp))
+            BasicText(level.description, Modifier.padding(top = 2.dp),
+                style = style.copy(fontSize = 13.sp, color = palette.text.copy(alpha = .7f)))
+        }
+        Box(Modifier.size(20.dp).border(1.5.dp, palette.accent, CircleShape).padding(5.dp)) {
+            if (chosen) Box(Modifier.fillMaxSize().background(palette.accent, CircleShape))
+        }
     }
 }
 
